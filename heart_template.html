@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>Heart</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden;
+            -webkit-tap-highlight-color:transparent;overscroll-behavior:none}
+  #cv{display:block;width:100%;height:100%;background:#000}
+  #load{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+        background:#000;color:#ff7ac0;font:15px/1.6 -apple-system,"Helvetica Neue","PingFang SC",Arial,sans-serif;
+        letter-spacing:.06em;transition:opacity .6s ease;z-index:9}
+  #load.gone{opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="load"><span id="loadtxt">正在生成心形…</span></div>
+<script>
+(function () {
+"use strict";
+
+/* ============ 参数 ============ */
+var WORLD      = 0.05;
+var CLOSE      = 0.1;
+var N_FIXED    = 20000;
+/* 心形内侧（壳层）粒子密度系数：1.0 = 与 v2 相同，越小内侧颗粒越稀 */
+var INNER_D    = 0.72;
+var PT_ORDER   = null;
+
+/* 心外围轮廓粒子密度系数：1.0 = 与 v2 相同，数值越小外围雾越淡 */
+var OUTER_D    = 0.62;
+var N_RAND     = 7000;
+var N_RAND_EFF = 7000;
+var TOTAL      = 30;
+var FRAME_MS   = 50;
+var SPARK_N    = 400;
+var BLUR_SIGMA = 0.55;
+var PT_SCALE   = 10000;
+
+/* 形状：把 x 方向拉宽，贴近经典爱心轮廓 */
+var X_STRETCH  = 1.18;
+/* 纵向拉伸：1.0 为 v2 原比例，越大心越高 */
+var Y_STRETCH  = 1.20;
+
+var R_BASE = 480;
+var R_MIN  = 360;
+var R      = R_BASE;
+
+/* ============ 预生成点云 ============ */
+var POINTS_B64 = "__POINTS_B64__";
+
+var FIXED = null, RAND = null, NORM = null, SPARK = null;
+
+function decodePoints() {
+  var bin = atob(POINTS_B64);
+  var len = bin.length;
+  var bytes = new Uint8Array(len);
+  for (var i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  var i16 = new Int16Array(bytes.buffer);
+
+  var nf = N_FIXED * 3, nr = N_RAND * 3;
+  FIXED = new Float32Array(nf);
+  RAND = new Float32Array(nr);
+  for (var a = 0; a < nf; a++) FIXED[a] = i16[a] / PT_SCALE;
+  for (var b = 0; b < nr; b++) RAND[b] = i16[nf + b] / PT_SCALE;
+}
+
+function normal01() {
+  var u1 = Math.random(), u2 = Math.random();
+  if (u1 <= 1e-12) u1 = 1e-12;
+  return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+}
+
+/* ============ 颜色：七色粉紫谱 ============ */
+/* 热粉 / 紫红 / 浅粉 / 紫罗兰 / 深粉 / 中等紫罗兰红 / 浅珊瑚 */
+var C_HOTPINK  = [255, 105, 180];
+var C_MAGENTA  = [218, 112, 214];
+var C_LIGHTPINK = [255, 182, 193];
+var C_VIOLET   = [242, 118, 250];
+var C_DEEPPINK = [255,  20, 147];
+var C_VIOLETRD = [199,  21, 133];
+var C_CORAL    = [255, 196, 186];
+
+/* 色环：深粉 → 热粉 → 浅粉 → 浅珊瑚 → 紫罗兰 → 紫红 → 中紫红 → 回到深粉 */
+var RING = [
+  C_DEEPPINK,
+  C_HOTPINK,
+  C_LIGHTPINK,
+  [255, 196, 186],
+  C_VIOLET,
+  C_MAGENTA,
+  C_VIOLETRD
+];
+var RING_N  = 7;
+var HUE_RES = 128;   /* 色环分辨率 */
+var LVL_N   = 40;    /* 亮度档数，s = lv/16，覆盖 0~2.44 */
+
+var LUT2 = new Uint32Array(LVL_N * HUE_RES);
+(function initLUT2() {
+  for (var l = 0; l < LVL_N; l++) {
+    var s = l / 16;
+    var v = s > 1 ? 1 : Math.pow(s, 0.50);
+    var whiten = s > 0.90 ? (s - 0.90) * 0.50 : 0;
+    if (whiten > 0.50) whiten = 0.50;
+    for (var h = 0; h < HUE_RES; h++) {
+      var f = h / HUE_RES * RING_N;
+      var i0 = f | 0;
+      var t = f - i0;
+      var c0 = RING[i0 % RING_N], c1 = RING[(i0 + 1) % RING_N];
+      var r = c0[0] + (c1[0] - c0[0]) * t;
+      var g = c0[1] + (c1[1] - c0[1]) * t;
+      var b = c0[2] + (c1[2] - c0[2]) * t;
+      r = (r + (255 - r) * whiten) * v;
+      g = (g + (255 - g) * whiten) * v;
+      b = (b + (255 - b) * whiten) * v;
+      if (r > 255) r = 255;
+      if (g > 255) g = 255;
+      if (b > 255) b = 255;
+      LUT2[l * HUE_RES + h] =
+        (0xff000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0)) >>> 0;
+    }
+  }
+})();
+
+/* 底色：按亮度走的单色粉紫渐变（暗紫红 → 热粉 → 浅粉 → 近白） */
+var STOPS1 = [
+  [0.000, [  0,   0,   0]],
+  [0.045, [ 92,   6,  62]],
+  [0.160, [199,  21, 133]],
+  [0.360, [218, 112, 214]],
+  [0.620, [255, 105, 180]],
+  [0.950, [255,  20, 147]],
+  [1.350, [255, 150, 190]],
+  [1.700, [255, 182, 193]],
+  [2.440, [255, 214, 226]]
+];
+
+var LUT1 = new Uint32Array(LVL_N);
+
+(function initLUT1() {
+  for (var l = 0; l < LVL_N; l++) {
+    var s = l / 16, c = STOPS1[STOPS1.length - 1][1], i, t, p, q;
+    for (i = 1; i < STOPS1.length; i++) {
+      if (s <= STOPS1[i][0]) {
+        t = (s - STOPS1[i - 1][0]) / (STOPS1[i][0] - STOPS1[i - 1][0]);
+        p = STOPS1[i - 1][1];
+        q = STOPS1[i][1];
+        c = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t];
+        break;
+      }
+    }
+    var cr = c[0] < 0 ? 0 : (c[0] > 255 ? 255 : c[0] | 0);
+    var cg = c[1] < 0 ? 0 : (c[1] > 255 ? 255 : c[1] | 0);
+    var cb = c[2] < 0 ? 0 : (c[2] > 255 ? 255 : c[2] | 0);
+    LUT1[l] = (0xff000000 | (cb << 16) | (cg << 8) | cr) >>> 0;
+  }
+})();
+
+/* 空间色相图：按小块随机打散，让颜色碎成颗粒而不是整片分区 */
+var hueMap = null;
+
+function buildHueMap() {
+  hueMap = new Uint8Array(R * R);
+  var BS = 2;  /* 块边长：越小越碎 */
+  for (var by = 0; by < R; by += BS) {
+    for (var bx = 0; bx < R; bx += BS) {
+      var v = (Math.random() * HUE_RES) | 0;
+      var ey = by + BS < R ? by + BS : R;
+      var ex = bx + BS < R ? bx + BS : R;
+      for (var yy = by; yy < ey; yy++) {
+        var row = yy * R;
+        for (var xx = bx; xx < ex; xx++) hueMap[row + xx] = v;
+      }
+    }
+  }
+}
+
+/* 每个固定点自带一个颜色，锐点层直接用它 */
+var PT_COL = null;
+var RING32 = new Uint32Array(7);
+
+(function initRing32() {
+  for (var i = 0; i < 7; i++) {
+    RING32[i] = (0xff000000 | (RING[i][2] << 16) | (RING[i][1] << 8) | RING[i][0]) >>> 0;
+  }
+})();
+
+var RING_W = [18, 18, 12, 8, 18, 16, 10];  /* 深粉 热粉 浅粉 珊瑚 紫罗兰 紫红 中紫红 */
+
+function pickRingColor() {
+  var total = 0, i;
+  for (i = 0; i < RING_W.length; i++) total += RING_W[i];
+  var r = Math.random() * total;
+  for (i = 0; i < RING_W.length; i++) {
+    r -= RING_W[i];
+    if (r <= 0) return i;
+  }
+  return 0;
+}
+
+function buildPointColors() {
+  PT_COL = new Uint8Array(N_FIXED);
+  for (var i = 0; i < N_FIXED; i++) PT_COL[i] = pickRingColor();
+}
+
+/* ============ 火花配色池 ============ */
+var SPARK_POOL = [
+  [255, 255, 255],   /* 白 */
+  C_HOTPINK,         /* 热粉 */
+  C_DEEPPINK,        /* 深粉 */
+  C_MAGENTA,         /* 紫红 */
+  C_LIGHTPINK,       /* 浅粉 */
+  C_VIOLET,          /* 紫罗兰 */
+  C_VIOLETRD,        /* 中等紫罗兰红 */
+  C_CORAL            /* 浅珊瑚 */
+];
+/* 累计权重：白 32 / 热粉 20 / 深粉 16 / 紫红 12 / 浅粉 10 / 紫罗兰 8 / 中紫红 6 / 珊瑚 4 */
+var SPARK_W = [32, 20, 16, 12, 10, 8, 6, 4];
+
+function pickSparkColor() {
+  var total = 0, i;
+  for (i = 0; i < SPARK_W.length; i++) total += SPARK_W[i];
+  var r = Math.random() * total;
+  for (i = 0; i < SPARK_W.length; i++) {
+    r -= SPARK_W[i];
+    if (r <= 0) return i;
+  }
+  return 0;
+}
+
+function buildSparks() {
+  var arr = new Array(SPARK_N);
+  for (var i = 0; i < SPARK_N; i++) {
+    var r = (Math.random() * N_FIXED) | 0;
+    var m = 0.90 + Math.random() * 0.30;
+    var ci = pickSparkColor();
+    arr[i] = {
+      x: FIXED[r * 3] * m, y: FIXED[r * 3 + 1] * m, z: FIXED[r * 3 + 2] * m,
+      r0: 0.20 + Math.random() * 0.40,
+      r1: 1.15 + Math.random() * 0.50,
+      phase: Math.random(),
+      color: ci,
+      size: ci === 0 ? 2 : (1 + ((Math.random() * 2) | 0))
+    };
+  }
+  return arr;
+}
+
+/* ============ 画布 ============ */
+var cv = document.getElementById("cv");
+var ctx = cv.getContext("2d", { alpha: false });
+var loadEl = document.getElementById("load");
+var loadTxt = document.getElementById("loadtxt");
+
+var off, octx, imgData, pix32, buf, tmp;
+var RATIO_PX, HALF, OFFSET_Y, GAIN, KER, HUEX, HUEY;
+
+function alloc() {
+  off = document.createElement("canvas");
+  off.width = R; off.height = R;
+  octx = off.getContext("2d", { alpha: false });
+  imgData = octx.createImageData(R, R);
+  pix32 = new Uint32Array(imgData.data.buffer);
+  buf = new Float32Array(R * R);
+  tmp = new Float32Array(R * R);
+
+  RATIO_PX = (R / WORLD) * 1.12;
+  HALF = R / 2;
+  OFFSET_Y = R * 0.05;
+  GAIN = (R / 600) * (R / 600);
+
+  var rad = 2, n = 5, sum = 0;
+  KER = new Float32Array(n);
+  for (var i = 0; i < n; i++) {
+    var d = i - rad;
+    KER[i] = Math.exp(-(d * d) / (2 * BLUR_SIGMA * BLUR_SIGMA));
+    sum += KER[i];
+  }
+  for (var j = 0; j < n; j++) KER[j] /= sum;
+
+  buildHueMap();
+}
+
+var drawSize = 0;
+var lastW = 0, lastH = 0;
+
+function resize() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  var w = window.innerWidth, h = window.innerHeight;
+  if (w === lastW && h === lastH) return;
+  lastW = w; lastH = h;
+  cv.width = Math.max(1, Math.round(w * dpr));
+  cv.height = Math.max(1, Math.round(h * dpr));
+  drawSize = Math.min(cv.width, cv.height);
+  ctx = cv.getContext("2d", { alpha: false });
+  ctx.imageSmoothingEnabled = true;
+}
+
+function setLoad(s) { loadTxt.textContent = s; }
+
+/* ============ 渲染一帧 ============ */
+var lastCost = 0;
+
+function drawFrame(ratio, randratio, frame) {
+  var t0 = performance.now();
+  buf.fill(0);
+
+  var i, x, y, z, cl1, sx, sy, d2, sphere, blend, kk;
+
+  /* 固定壳点 */
+  for (i = 0; i < N_FIXED; i++) {
+    x = FIXED[i * 3] * 0.9;
+    y = FIXED[i * 3 + 1] * 0.9;
+    z = FIXED[i * 3 + 2] * 0.9;
+
+    d2 = Math.sqrt(x * x + y * y + z * z);
+    sphere = 0.4 / (d2 > 1e-6 ? d2 : 1e-6);
+    blend = 0.9 + (sphere - 0.9) * (ratio * 0.3);
+    x *= blend; y *= blend; z *= blend;
+
+    cl1 = y + 2.0;
+    if (cl1 < 1e-6) cl1 = 1e-6;
+    kk = (CLOSE / cl1) * RATIO_PX;
+    sx = (HALF + x * X_STRETCH * kk) | 0;
+    sy = (HALF + (-z * Y_STRETCH) * kk + OFFSET_Y) | 0;
+
+    if (sx >= 0 && sx < R && sy >= 0 && sy < R) buf[sy * R + sx] += GAIN;
+    sx++; sy++;
+    if (sx >= 0 && sx < R && sy >= 0 && sy < R) buf[sy * R + sx] += GAIN;
+  }
+
+  /* 随机抖动点 */
+  var vr = 0.2 * randratio;
+  for (i = 0; i < N_RAND_EFF; i++) {
+    var rs = 1.0 + vr * NORM[i];
+    x = RAND[i * 3] * rs;
+    y = RAND[i * 3 + 1] * rs;
+    z = RAND[i * 3 + 2] * rs;
+
+    cl1 = y + 2.0;
+    if (cl1 < 1e-6) cl1 = 1e-6;
+    kk = (CLOSE / cl1) * RATIO_PX;
+    sx = (HALF + x * X_STRETCH * kk) | 0;
+    sy = (HALF + (-z * Y_STRETCH) * kk + OFFSET_Y) | 0;
+
+    if (sx >= 0 && sx < R && sy >= 0 && sy < R) buf[sy * R + sx] += GAIN;
+    sx++; sy++;
+    if (sx >= 0 && sx < R && sy >= 0 && sy < R) buf[sy * R + sx] += GAIN;
+  }
+
+  /* 分离高斯模糊 */
+  var y2, x2, k, base, s, xx, yy;
+  for (y2 = 0; y2 < R; y2++) {
+    base = y2 * R;
+    for (x2 = 0; x2 < R; x2++) {
+      s = 0;
+      for (k = 0; k < 5; k++) {
+        xx = x2 + k - 2;
+        if (xx < 0) xx = 0; else if (xx >= R) xx = R - 1;
+        s += buf[base + xx] * KER[k];
+      }
+      tmp[base + x2] = s;
+    }
+  }
+  for (x2 = 0; x2 < R; x2++) {
+    for (y2 = 0; y2 < R; y2++) {
+      s = 0;
+      for (k = 0; k < 5; k++) {
+        yy = y2 + k - 2;
+        if (yy < 0) yy = 0; else if (yy >= R) yy = R - 1;
+        s += tmp[yy * R + x2] * KER[k];
+      }
+      buf[y2 * R + x2] = s;
+    }
+  }
+
+  /* 上色：底色按亮度走单色渐变 */
+  var pp = 0;
+  for (var pc = 0; pc < R * R; pc++, pp++) {
+    var sv = buf[pp];
+    if (sv < 0.05) { pix32[pp] = 0xff000000; continue; }
+    var lv = (sv * 16) | 0;
+    if (lv > LVL_N - 1) lv = LVL_N - 1;
+    pix32[pp] = LUT1[lv];
+  }
+
+  /* 锐利粒子层：把原始点以纯色重新点一遍，叠在辉光上，恢复颗粒感 */
+  var nSharp = Math.round(N_FIXED * INNER_D);
+  for (var si = 0; si < nSharp; si++) {
+    i = PT_ORDER[si];
+    x = FIXED[i * 3] * 0.9;
+    y = FIXED[i * 3 + 1] * 0.9;
+    z = FIXED[i * 3 + 2] * 0.9;
+
+    d2 = Math.sqrt(x * x + y * y + z * z);
+    sphere = 0.4 / (d2 > 1e-6 ? d2 : 1e-6);
+    blend = 0.9 + (sphere - 0.9) * (ratio * 0.3);
+    x *= blend; y *= blend; z *= blend;
+
+    cl1 = y + 2.0;
+    if (cl1 < 1e-6) cl1 = 1e-6;
+    kk = (CLOSE / cl1) * RATIO_PX;
+    sx = (HALF + x * X_STRETCH * kk) | 0;
+    sy = (HALF + (-z * Y_STRETCH) * kk + OFFSET_Y) | 0;
+    if (sx < 0 || sx >= R || sy < 0 || sy >= R) continue;
+
+    var hi = sy * R + sx;
+    var cp = RING32[PT_COL[i]];
+    pix32[hi] = cp;
+    if (sx + 1 < R) pix32[hi + 1] = cp;
+    if (sy + 1 < R) pix32[hi + R] = cp;
+  }
+
+  /* 火花 */
+  for (i = 0; i < SPARK_N; i++) {
+    var sp = SPARK[i];
+    var ti = frame / TOTAL + sp.phase;
+    ti = ti - Math.floor(ti);
+    var grow = sp.r0 + (sp.r1 - sp.r0) * ti;
+
+    var qy = sp.y * grow + 2.0;
+    if (qy < 1e-6) qy = 1e-6;
+    var qk = (CLOSE / qy) * RATIO_PX;
+    var ax = (HALF + sp.x * grow * X_STRETCH * qk) | 0;
+    var ay = (HALF + (-sp.z * grow * Y_STRETCH) * qk + OFFSET_Y) | 0;
+    if (ax < 0 || ax >= R || ay < 0 || ay >= R) continue;
+
+    var cc = SPARK_POOL[sp.color];
+    var fade = sp.color === 0 ? (1.0 - 0.20 * ti) : (1.0 - 0.55 * ti);
+    if (fade < 0) fade = 0;
+    var cr = (cc[0] * fade) | 0;
+    var cg = (cc[1] * fade) | 0;
+    var cb = (cc[2] * fade) | 0;
+    var px32 = (0xff000000 | (cb << 16) | (cg << 8) | cr) >>> 0;
+
+    var bxx, byy, pyy, pxx;
+    for (byy = 0; byy < sp.size; byy++) {
+      pyy = ay + byy;
+      if (pyy < 0 || pyy >= R) continue;
+      for (bxx = 0; bxx < sp.size; bxx++) {
+        pxx = ax + bxx;
+        if (pxx < 0 || pxx >= R) continue;
+        pix32[pyy * R + pxx] = px32;
+      }
+    }
+
+    if (sp.color === 0 || sp.color === 2) {
+      var g2 = grow - 0.07;
+      if (g2 > 0.10) {
+        var t1 = sp.y * g2 + 2.0;
+        if (t1 < 1e-6) t1 = 1e-6;
+        var tk = (CLOSE / t1) * RATIO_PX;
+        var bx = (HALF + sp.x * g2 * X_STRETCH * tk) | 0;
+        var by = (HALF + (-sp.z * g2 * Y_STRETCH) * tk + OFFSET_Y) | 0;
+        if (bx >= 0 && bx < R && by >= 0 && by < R) {
+          pix32[by * R + bx] = (0xff000000 | ((cb >> 1) << 16) | ((cg >> 1) << 8) | (cr >> 1)) >>> 0;
+        }
+      }
+    }
+  }
+
+  octx.putImageData(imgData, 0, 0);
+
+  var dx = (cv.width - drawSize) * 0.5;
+  var dy = (cv.height - drawSize) * 0.5;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.drawImage(off, dx, dy, drawSize, drawSize);
+
+  lastCost = performance.now() - t0;
+}
+
+/* ============ 自适应降级 ============ */
+var costSum = 0, costCnt = 0;
+
+function checkPerf() {
+  costSum += lastCost; costCnt++;
+  if (costCnt < 14) return;
+  var avg = costSum / costCnt;
+  costSum = 0; costCnt = 0;
+  if (avg > 55 && R > R_MIN) {
+    R = R_MIN;
+    alloc();
+    lastFrame = -1;
+  }
+}
+
+/* ============ 主循环 ============ */
+var lastFrame = -1;
+
+function loop() {
+  if (window.innerWidth !== lastW || window.innerHeight !== lastH) resize();
+
+  var now = performance.now();
+  var fi = Math.floor(now / FRAME_MS) % TOTAL;
+
+  if (fi !== lastFrame) {
+    lastFrame = fi;
+    var fr = fi / (TOTAL - 1);
+    fr = fr * fr;
+    var ratio = Math.sin(fr * Math.PI) * 0.743144;
+    var randratio = Math.sin(fr * Math.PI * 2.0 + TOTAL / 2.0);
+    drawFrame(ratio, randratio, fi);
+    checkPerf();
+  }
+  requestAnimationFrame(loop);
+}
+
+/* ============ 启动 ============ */
+window.onerror = function (msg) { document.title = "ERR:" + msg; };
+
+/* 密度档位：?d=0.8 之类，缺省按 1.0 */
+(function () {
+  var mo = /[?&]d=([0-9.]+)/.exec(location.search);
+  if (mo) {
+    var dv = parseFloat(mo[1]);
+    if (dv > 0.1 && dv <= 1.0) OUTER_D = dv;
+  }
+  N_RAND_EFF = Math.max(300, Math.round(N_RAND * OUTER_D));
+
+  var mi = /[?&]i=([0-9.]+)/.exec(location.search);
+  if (mi) {
+    var iv = parseFloat(mi[1]);
+    if (iv > 0.1 && iv <= 1.0) INNER_D = iv;
+  }
+
+  var my = /[?&]y=([0-9.]+)/.exec(location.search);
+  if (my) {
+    var yv = parseFloat(my[1]);
+    if (yv > 0.6 && yv <= 1.6) Y_STRETCH = yv;
+  }
+})();
+
+alloc();
+resize();
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", function () { setTimeout(resize, 120); });
+
+setLoad("正在生成心形…");
+
+requestAnimationFrame(function () {
+  decodePoints();
+  buildPointColors();
+
+  NORM = new Float32Array(N_RAND);
+  for (var i = 0; i < N_RAND; i++) NORM[i] = normal01();
+
+  SPARK = buildSparks();
+
+  PT_ORDER = new Uint32Array(N_FIXED);
+  for (var oi = 0; oi < N_FIXED; oi++) PT_ORDER[oi] = oi;
+  for (var oi2 = N_FIXED - 1; oi2 > 0; oi2--) {
+    var oj = (Math.random() * (oi2 + 1)) | 0;
+    var ot = PT_ORDER[oi2]; PT_ORDER[oi2] = PT_ORDER[oj]; PT_ORDER[oj] = ot;
+  }
+
+  drawFrame(0, 0, 0);
+  loadEl.classList.add("gone");
+  setTimeout(function () { loadEl.style.display = "none"; }, 700);
+
+  requestAnimationFrame(loop);
+});
+
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+# Project: heart3d
+# Makefile created by Embarcadero Dev-C++ 6.3
+
+CPP      = g++.exe -D__DEBUG__
+CC       = gcc.exe -D__DEBUG__
+WINDRES  = windres.exe
+OBJ      = main.o acllib.o
+LINKOBJ  = main.o acllib.o
+LIBS     = -L"D:/DevCpp/Dev-Cpp/TDM-GCC-64/lib" -L"D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/lib" -static-libgcc -mwindows D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/lib/libwinmm.a D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/lib/libmsimg32.a D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/lib/libkernel32.a D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/lib/libuser32.a D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/lib/libgdi32.a D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/lib/libole32.a D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/lib/liboleaut32.a D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/lib/libuuid.a -g3
+INCS     = -I"D:/DevCpp/Dev-Cpp/TDM-GCC-64/include" -I"D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/include" -I"D:/DevCpp/Dev-Cpp/TDM-GCC-64/lib/gcc/x86_64-w64-mingw32/9.2.0/include"
+CXXINCS  = -I"D:/DevCpp/Dev-Cpp/TDM-GCC-64/include" -I"D:/DevCpp/Dev-Cpp/TDM-GCC-64/x86_64-w64-mingw32/include" -I"D:/DevCpp/Dev-Cpp/TDM-GCC-64/lib/gcc/x86_64-w64-mingw32/9.2.0/include" -I"D:/DevCpp/Dev-Cpp/TDM-GCC-64/lib/gcc/x86_64-w64-mingw32/9.2.0/include/c++"
+BIN      = heart3d.exe
+CXXFLAGS = $(CXXINCS) -g3 -finput-charset=UTF-8 -fexec-charset=GBK
+CFLAGS   = $(INCS) -g3 -finput-charset=UTF-8 -fexec-charset=GBK
+DEL      = D:\DevCpp\Dev-Cpp\DevCpp.exe INTERNAL_DEL
+
+.PHONY: all all-before all-after clean clean-custom
+
+all: all-before $(BIN) all-after
+
+clean: clean-custom
+	${DEL} $(OBJ) $(BIN)
+
+$(BIN): $(OBJ)
+	$(CC) $(LINKOBJ) -o $(BIN) $(LIBS)
+
+main.o: main.c
+	$(CC) -c main.c -o main.o $(CFLAGS)
+
+acllib.o: acllib.c
+	$(CC) -c acllib.c -o acllib.o $(CFLAGS)

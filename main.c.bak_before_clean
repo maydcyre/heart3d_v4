@@ -1,0 +1,771 @@
+/*
+ * heart3d - 3D particle heart, rendered live into an ACLlib window.
+ *
+ * Ported from the original offline PNG generator (1.c) with three changes:
+ *   1. Orientation fixed: the heart's tip now points DOWN (was upside down).
+ *      The old projection did  viewy = H - (center + y*ratio)  which flipped
+ *      the vertical axis a second time.  Now it is  viewy = center + y*ratio.
+ *   2. No image files are written. Every frame is drawn straight to the window
+ *      with ACLlib (SetPixel-free: horizontal runs are collapsed into lines).
+ *   3. Loops forever through the 30-frame growth cycle instead of exiting.
+ *
+ * Build: ACLlib project, link libwinmm / libmsimg32 / libkernel32 / libuser32 /
+ *        libgdi32 / libole32 / liboleaut32 / libuuid, -mwindows.
+ */
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include "acllib.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define CW 600
+#define CH 600
+
+static const double world_width  = 0.05;
+static const double world_heigth = 0.05;
+
+#define FIXED_POINT_SIZE 20000
+static const double fixed_scale_range[2] = { 4.0, 4.3 };
+static const double min_scale[3] = { 0.9, 0.9, 0.9 };
+static const double max_scale[3] = { 0.9, 0.9, 0.9 };
+
+#define RANDOM_POINT_SIZE 7000
+static const double random_scale_range[2] = { 3.5, 3.9 };
+static const double random_point_maxvar = 0.2;
+
+static const double mid_point_ignore = 0.95;
+
+static const double camera_close_plane = 0.1;
+static const double camera_position[3] = { 0.0, -2.0, 0.0 };
+
+static const double hue = 0.99;
+static const int    color_strength = 255;
+
+static const int total_frames = 30;
+static const int frame_delay_ms = 50;
+
+static double g_points[FIXED_POINT_SIZE][3];
+static double g_rand[RANDOM_POINT_SIZE][3];
+static double g_norm[RANDOM_POINT_SIZE];
+static double g_strength[CH][CW];
+static unsigned char g_lut[64][3];
+static unsigned char g_bgr[CW * CH * 3];
+static double g_blurTmp[CH][CW];
+
+static int g_frame = 0;
+
+/* ============================ math helpers ============================ */
+
+static double heart_func(double x, double y, double z, double scale)
+{
+    double half = scale / 2.0;
+    double t;
+    x = x * scale - half;
+    y = y * scale - half;
+    z = z * scale - half;
+    t = x * x + 9.0 / 4.0 * (y * y) + z * z - 1.0;
+    return t * t * t - (x * x) * (z * z * z) - 9.0 / 200.0 * (y * y) * (z * z * z);
+}
+
+static void lerp_vector(const double *a, const double *b, double ratio, double *result)
+{
+    int i;
+    for (i = 0; i < 3; i++)
+        result[i] = a[i] + (b[i] - a[i]) * ratio;
+}
+
+static double lerp_float(double a, double b, double ratio)
+{
+    return a + (b - a) * ratio;
+}
+
+static double distance3(const double *p)
+{
+    return sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+}
+
+static double rnd01(void)
+{
+    return (double)rand() / ((double)RAND_MAX + 1.0);
+}
+
+static double inside_rand(double tense)
+{
+    double x = rnd01();
+    if (x <= 0.0) x = 1e-12;
+    return -tense * log(x);
+}
+
+static double normalvariate(double mean, double var)
+{
+    double u1, u2, z;
+    do { u1 = rnd01(); } while (u1 <= 1e-12);
+    u2 = rnd01();
+    z = sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+    return mean + var * z;
+}
+
+static void hsv_to_rgb(double h, double s, double v, double *r, double *g, double *b)
+{
+    double hh, frac, p, q, t;
+    int i;
+
+    if (s == 0.0) { *r = *g = *b = v; return; }
+
+    hh = h * 6.0;
+    if (hh >= 6.0) hh = 0.0;
+    i = (int)floor(hh);
+    frac = hh - i;
+    p = v * (1.0 - s);
+    q = v * (1.0 - s * frac);
+    t = v * (1.0 - s * (1.0 - frac));
+
+    switch (i) {
+        case 0: *r = v; *g = t; *b = p; break;
+        case 1: *r = q; *g = v; *b = p; break;
+        case 2: *r = p; *g = v; *b = t; break;
+        case 3: *r = p; *g = q; *b = v; break;
+        case 4: *r = t; *g = p; *b = v; break;
+        default:*r = v; *g = p; *b = q; break;
+    }
+}
+
+static void get_color(double strength, int *rgb)
+{
+    double r, g, b, rr, gg, bb;
+
+    if (strength >= 1.0)
+        hsv_to_rgb(hue, 2.0 - strength, 1.0, &r, &g, &b);
+    else
+        hsv_to_rgb(hue, 1.0, strength, &r, &g, &b);
+
+    rr = r * 256.0;
+    gg = g * 256.0;
+    bb = b * 256.0;
+    rgb[0] = (int)(rr < 255.0 ? rr : 255.0);
+    rgb[1] = (int)(gg < 255.0 ? gg : 255.0);
+    rgb[2] = (int)(bb < 255.0 ? bb : 255.0);
+}
+
+static void init_lut(void)
+{
+    int i, rgb[3];
+    for (i = 0; i < 64; i++) {
+        double s = (double)i / 32.0;
+        if (s < 0.03) {
+            g_lut[i][0] = g_lut[i][1] = g_lut[i][2] = 0;
+        } else {
+            get_color(s, rgb);
+            g_lut[i][0] = (unsigned char)rgb[0];
+            g_lut[i][1] = (unsigned char)rgb[1];
+            g_lut[i][2] = (unsigned char)rgb[2];
+        }
+    }
+}
+
+/* ========================= point generation ========================= */
+
+static void gen_points(void)
+{
+    int index = 0;
+
+    while (index < FIXED_POINT_SIZE) {
+        double x = rnd01();
+        double y = rnd01();
+        double z = rnd01();
+        double mheartValue, mid_ignore, heartValue, sheartValue;
+        double sz, len, k, newY, rheartValue, dist;
+
+        mheartValue = heart_func(x, 0.5, z, fixed_scale_range[1]);
+        mid_ignore = rnd01();
+        if (mheartValue < 0 && mid_ignore < mid_point_ignore)
+            continue;
+
+        heartValue = heart_func(x, y, z, fixed_scale_range[0]);
+        sz = z - 0.01;
+        sheartValue = heart_func(x, y, sz, fixed_scale_range[1]);
+
+        if (!(heartValue < 0 && sheartValue > 0))
+            continue;
+
+        g_points[index][0] = x - 0.5;
+        g_points[index][1] = y - 0.5;
+        g_points[index][2] = z - 0.5;
+
+        len = 0.7;
+        k = 1.0 - len * inside_rand(0.2);
+        g_points[index][0] *= k;
+        g_points[index][1] *= k;
+        g_points[index][2] *= k;
+
+        newY = rnd01() - 0.5;
+        rheartValue = heart_func(g_points[index][0] + 0.5, newY + 0.5,
+                                 g_points[index][2] + 0.5, fixed_scale_range[0]);
+        if (rheartValue > 0)
+            continue;
+
+        g_points[index][1] = newY;
+
+        dist = distance3(g_points[index]);
+        if (dist < 0.12)
+            continue;
+
+        index++;
+    }
+}
+
+static double g_randBase[RANDOM_POINT_SIZE][3];
+
+/* Rejection sampling is expensive, so the shell points are built once.
+   Each frame only jitters them, which looks the same but costs ~1 ms. */
+static void init_rand_points(void)
+{
+    int index = 0;
+
+    while (index < RANDOM_POINT_SIZE) {
+        double x = rnd01();
+        double y = rnd01();
+        double z = rnd01();
+        double mheartValue, mid_ignore, heartValue, sheartValue;
+        double dist, len, k;
+
+        mheartValue = heart_func(x, 0.5, z, random_scale_range[1]);
+        mid_ignore = rnd01();
+        if (mheartValue < 0 && mid_ignore < mid_point_ignore)
+            continue;
+
+        heartValue = heart_func(x, y, z, random_scale_range[0]);
+        sheartValue = heart_func(x, y, z, random_scale_range[1]);
+
+        if (!(heartValue < 0 && sheartValue > 0))
+            continue;
+
+        g_randBase[index][0] = x - 0.5;
+        g_randBase[index][1] = y - 0.5;
+        g_randBase[index][2] = z - 0.5;
+
+        dist = distance3(g_randBase[index]);
+        if (dist < 0.12)
+            continue;
+
+        len = 0.7;
+        k = 1.0 - len * inside_rand(0.2);
+        g_randBase[index][0] *= k;
+        g_randBase[index][1] *= k;
+        g_randBase[index][2] *= k;
+        index++;
+    }
+
+    for (index = 0; index < RANDOM_POINT_SIZE; index++)
+        g_norm[index] = normalvariate(0.0, 1.0);
+}
+
+static void jitter_rand_points(double ratio)
+{
+    int i;
+    double var = random_point_maxvar * ratio;
+
+    for (i = 0; i < RANDOM_POINT_SIZE; i++) {
+        double randScale = 1.0 + var * g_norm[i];
+        g_rand[i][0] = g_randBase[i][0] * randScale;
+        g_rand[i][1] = g_randBase[i][1] * randScale;
+        g_rand[i][2] = g_randBase[i][2] * randScale;
+    }
+}
+
+/* ============================ projection ============================ */
+
+/*
+ * World -> camera local -> camera space -> screen.
+ * NOTE the sign on the vertical axis: sy = center + cz*ratioy.
+ * The original code used H-(center+y*ratio), which mirrored the heart
+ * vertically. With that one flip removed the tip points down.
+ */
+static void project_point(const double *wp, int *sx, int *sy)
+{
+    double cl[3];
+    double cx, cz;
+
+    cl[0] = wp[0] - camera_position[0];
+    cl[1] = wp[1] - camera_position[1];
+    cl[2] = wp[2] - camera_position[2];
+
+    if (cl[1] < 1e-6) cl[1] = 1e-6;
+
+    cx = cl[0] * (camera_close_plane / cl[1]);
+    cz = -cl[2] * (camera_close_plane / cl[1]);
+
+    *sx = (int)(CW / 2.0 + cx * (CW / world_width));
+    *sy = (int)(CH / 2.0 + cz * (CH / world_heigth)) + 30;
+}
+
+/* ============================= drawing ============================= */
+
+static void splat(int x, int y)
+{
+    if (x < 0 || x >= CW || y < 0 || y >= CH)
+        return;
+    g_strength[y][x] += (double)color_strength / 255.0;
+}
+
+static void draw_point(const double *wp)
+{
+    int sx, sy, draw_size;
+
+    project_point(wp, &sx, &sy);
+
+    draw_size = 2;
+
+    splat(sx, sy);
+    if (draw_size >= 2) splat(sx + 1, sy + 1);
+    if (draw_size >= 3) splat(sx + 1, sy);
+    if (draw_size >= 4) splat(sx, sy + 1);
+}
+
+static void blur_buffer(double *buf, int w, int h, double sigma)
+{
+    int radius = (int)(4.0 * sigma + 0.5);
+    int size = 2 * radius + 1;
+    double *kernel = (double *)malloc(sizeof(double) * size);
+    int *ix = (int *)malloc(sizeof(int) * w * size);
+    int *iy = (int *)malloc(sizeof(int) * h * size);
+    double sum = 0.0;
+    int i, x, y, k;
+
+    if (!kernel || !ix || !iy) { free(kernel); free(ix); free(iy); return; }
+
+    for (i = -radius; i <= radius; i++) {
+        double v = exp(-(i * i) / (2.0 * sigma * sigma));
+        kernel[i + radius] = v;
+        sum += v;
+    }
+    for (i = 0; i < size; i++) kernel[i] /= sum;
+
+    for (x = 0; x < w; x++) {
+        for (k = -radius; k <= radius; k++) {
+            int xx = x + k;
+            if (xx < 0) xx = -xx - 1;
+            if (xx >= w) xx = 2 * w - xx - 1;
+            if (xx < 0) xx = 0;
+            if (xx >= w) xx = w - 1;
+            ix[x * size + (k + radius)] = xx;
+        }
+    }
+    for (y = 0; y < h; y++) {
+        for (k = -radius; k <= radius; k++) {
+            int yy = y + k;
+            if (yy < 0) yy = -yy - 1;
+            if (yy >= h) yy = 2 * h - yy - 1;
+            if (yy < 0) yy = 0;
+            if (yy >= h) yy = h - 1;
+            iy[y * size + (k + radius)] = yy;
+        }
+    }
+
+    for (y = 0; y < h; y++) {
+        const double *row = buf + y * w;
+        double *tmp = g_blurTmp[y];
+        for (x = 0; x < w; x++) {
+            double acc = 0.0;
+            const int *ip = ix + x * size;
+            for (k = 0; k < size; k++)
+                acc += row[ip[k]] * kernel[k];
+            tmp[x] = acc;
+        }
+    }
+    for (y = 0; y < h; y++) {
+        const int *ip = iy + y * size;
+        for (x = 0; x < w; x++) {
+            double acc = 0.0;
+            for (k = 0; k < size; k++)
+                acc += g_blurTmp[ip[k]][x] * kernel[k];
+            buf[y * w + x] = acc;
+        }
+    }
+
+    free(kernel);
+    free(ix);
+    free(iy);
+}
+
+#define MAX_SEGS 400000
+
+typedef struct {
+    short x0, x1, y;
+    unsigned char b;
+} Seg;
+
+static Seg g_segs[MAX_SEGS];
+static int g_segN = 0;
+
+static int bucket_of(double s)
+{
+    int b;
+    if (s < 0.03) return 0;
+    b = (int)(s * 32.0);
+    if (b > 60) b = 60;
+    return b + 1;
+}
+
+/* Pass 1: collapse each scanline into runs of identical brightness bucket.
+   Nothing is drawn here. */
+static int merged_bucket(int y, int x)
+{
+    int y2 = (y + 1 < CH) ? y + 1 : y;
+    int b1 = bucket_of(g_strength[y][x]);
+    int b2 = bucket_of(g_strength[y2][x]);
+    return b1 > b2 ? b1 : b2;
+}
+
+static void collect_row(int y)
+{
+    int x = 0;
+
+    while (x < CW) {
+        int start, b;
+
+        while (x < CW && merged_bucket(y, x) == 0) x++;
+        if (x >= CW) break;
+
+        start = x;
+        b = merged_bucket(y, x);
+        while (x < CW && merged_bucket(y, x) == b) x++;
+
+        if (g_segN < MAX_SEGS) {
+            g_segs[g_segN].x0 = (short)start;
+            g_segs[g_segN].x1 = (short)(x - 1);
+            g_segs[g_segN].y  = (short)y;
+            g_segs[g_segN].b  = (unsigned char)b;
+            g_segN++;
+        }
+    }
+}
+
+/* Pass 2: draw all runs of one bucket back to back.
+   setPenColor is called once per bucket instead of once per run,
+   which is what used to burn ~95% of the frame budget. */
+/* Pass 2: counting-sort segments by bucket, then draw in one pass. */
+static Seg g_sorted[MAX_SEGS];
+static int g_bucketStart[64];
+static int g_bucketCount[64];
+
+static void draw_segments(void)
+{
+    int i, b, sum = 0;
+
+    memset(g_bucketCount, 0, sizeof(g_bucketCount));
+    for (i = 0; i < g_segN; i++)
+        g_bucketCount[g_segs[i].b]++;
+
+    for (b = 0; b < 64; b++) {
+        g_bucketStart[b] = sum;
+        sum += g_bucketCount[b];
+    }
+
+    for (i = 0; i < g_segN; i++) {
+        int bb = g_segs[i].b;
+        g_sorted[g_bucketStart[bb]++] = g_segs[i];
+    }
+
+    sum = 0;
+    for (b = 0; b < 64; b++) {
+        g_bucketStart[b] = sum;
+        sum += g_bucketCount[b];
+    }
+
+    for (b = 1; b <= 61; b++) {
+        int cnt = g_bucketCount[b];
+        int k, rgb[3];
+        if (cnt <= 0) continue;
+        get_color((double)(b - 1) / 32.0, rgb);
+        setPenColor(RGB(rgb[0], rgb[1], rgb[2]));
+        for (k = 0; k < cnt; k++) {
+            Seg *s = &g_sorted[g_bucketStart[b] + k];
+            line(s->x0, s->y, s->x1, s->y);
+        }
+    }
+}
+
+#ifdef DUMP_FRAME
+static int g_dumped = 0;
+
+static void dump_render(const char *path)
+{
+    int x, y, rgb[3], b;
+    int w = CW, h = CH;
+    unsigned char *px = (unsigned char *)malloc((size_t)w * h * 3);
+    FILE *f;
+    BITMAPFILEHEADER bf;
+    BITMAPINFOHEADER bih;
+
+    if (!px) return;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            b = bucket_of(g_strength[y][x]);
+            if (b == 0) { rgb[0] = rgb[1] = rgb[2] = 0; }
+            else get_color((double)(b - 1) / 32.0, rgb);
+            px[(y * w + x) * 3 + 0] = (unsigned char)rgb[2];
+            px[(y * w + x) * 3 + 1] = (unsigned char)rgb[1];
+            px[(y * w + x) * 3 + 2] = (unsigned char)rgb[0];
+        }
+    }
+    f = fopen(path, "wb");
+    if (f) {
+        DWORD sz = (DWORD)w * h * 3;
+        ZeroMemory(&bf, sizeof(bf));
+        ZeroMemory(&bih, sizeof(bih));
+        bf.bfType = 0x4D42;
+        bf.bfSize = sizeof(bf) + sizeof(bih) + sz;
+        bf.bfOffBits = sizeof(bf) + sizeof(bih);
+        bih.biSize = sizeof(bih);
+        bih.biWidth = w;
+        bih.biHeight = -h;
+        bih.biPlanes = 1;
+        bih.biBitCount = 24;
+        bih.biCompression = BI_RGB;
+        fwrite(&bf, sizeof(bf), 1, f);
+        fwrite(&bih, sizeof(bih), 1, f);
+        fwrite(px, 1, sz, f);
+        fclose(f);
+    }
+    free(px);
+}
+#endif
+/* ============================ frame logic ============================ */
+
+#ifdef PROFILE
+static DWORD g_pm[4] = {0,0,0,0};
+static DWORD g_profAcc = 0;
+static int g_profN = 0;
+#define PMARK(i) (g_pm[i] = GetTickCount())
+#endif
+
+static void paint_frame(double ratio, double randratio)
+{
+    int i, y;
+    double scaled[3];
+    double point[3];
+
+#ifdef PROFILE
+    PMARK(0);
+#endif
+    memset(g_strength, 0, sizeof(g_strength));
+
+    lerp_vector(min_scale, max_scale, ratio, scaled);
+    for (i = 0; i < FIXED_POINT_SIZE; i++) {
+        double dist, radius, sphere_scale, blend;
+        int k;
+
+        for (k = 0; k < 3; k++) point[k] = g_points[i][k] * scaled[k];
+
+        dist = distance3(point);
+        radius = 0.4;
+        sphere_scale = radius / (dist > 1e-6 ? dist : 1e-6);
+        blend = lerp_float(0.9, sphere_scale, ratio * 0.3);
+        for (k = 0; k < 3; k++) point[k] *= blend;
+
+        draw_point(point);
+    }
+
+    jitter_rand_points(randratio);
+    for (i = 0; i < RANDOM_POINT_SIZE; i++)
+        draw_point(g_rand[i]);
+
+#ifdef PROFILE
+    PMARK(1);
+#endif
+    blur_buffer(&g_strength[0][0], CW, CH, 0.8);
+#ifdef PROFILE
+    PMARK(2);
+#endif
+
+#ifdef DUMP_FRAME
+    if (!g_dumped) {
+        g_dumped = 1;
+        dump_render("C:\\Users\\Admin1\\AppData\\Local\\Temp\\render_dump.bmp");
+    }
+#endif
+
+#ifdef PROFILE
+    PMARK(3);
+#endif
+    {
+        int x2, y2;
+        for (y2 = 0; y2 < CH; y2++) {
+            const double *row = g_strength[y2];
+            unsigned char *p = g_bgr + (size_t)y2 * CW * 3;
+            for (x2 = 0; x2 < CW; x2++) {
+                int idx = (int)(row[x2] * 32.0);
+                if (idx > 63) idx = 63;
+                p[0] = g_lut[idx][2];
+                p[1] = g_lut[idx][1];
+                p[2] = g_lut[idx][0];
+                p += 3;
+            }
+        }
+    }
+
+    beginPaint();
+    drawBGRBuffer(g_bgr, CW, CH);
+    endPaint();
+
+#ifdef PROFILE
+    {
+        DWORD t4 = GetTickCount();
+        g_profAcc += t4 - g_pm[0];
+        if (++g_profN >= 10) {
+            FILE *pf = fopen("C:\\Users\\Admin1\\AppData\\Local\\Temp\\prof.txt", "a");
+            if (pf) {
+                fprintf(pf, "total %u | sample %u blur %u build %u draw %u | segN %d\n",
+                        t4 - g_pm[0], g_pm[1] - g_pm[0], g_pm[2] - g_pm[1],
+                        g_pm[3] - g_pm[2], t4 - g_pm[3], g_segN);
+                fclose(pf);
+            }
+            g_profAcc = 0; g_profN = 0;
+        }
+    }
+#endif
+}
+
+#ifdef CAPTURE_FRAME
+static int g_capDone = 0;
+static DWORD g_capStart = 0;
+
+static void capture_window(int idx)
+{
+    extern HWND g_hWnd;
+    HWND hwnd = g_hWnd;
+    HDC hdcWin, hdcMem;
+    HBITMAP hb, hbOld;
+    BITMAPINFO bi;
+    RECT rc;
+    int w, h;
+    unsigned char *bits;
+    FILE *f;
+    BITMAPFILEHEADER bf;
+    char path[260];
+
+    { FILE *lg = fopen("C:\\Users\\Admin1\\AppData\\Local\\Temp\\cap_log.txt", "a"); if (lg) { fprintf(lg, "hwnd=%p w=%d\n", (void*)hwnd, idx); fclose(lg); } }
+    if (!hwnd) return;
+    GetClientRect(hwnd, &rc);
+    w = rc.right;
+    h = rc.bottom;
+    if (w <= 0 || h <= 0) return;
+
+    hdcWin = GetDC(hwnd);
+    hdcMem = CreateCompatibleDC(hdcWin);
+    hb = CreateCompatibleBitmap(hdcWin, w, h);
+    hbOld = (HBITMAP)SelectObject(hdcMem, hb);
+    BitBlt(hdcMem, 0, 0, w, h, hdcWin, 0, 0, SRCCOPY);
+    SelectObject(hdcMem, hbOld);
+
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 24;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    bits = (unsigned char *)malloc((size_t)w * h * 3);
+    GetDIBits(hdcMem, hb, 0, h, bits, &bi, DIB_RGB_COLORS);
+
+    sprintf(path, "C:\\Users\\Admin1\\AppData\\Local\\Temp\\win_cap_%d.bmp", idx);
+    f = fopen(path, "wb");
+    if (f) {
+        DWORD sz = (DWORD)w * h * 3;
+        bf.bfType = 0x4D42;
+        bf.bfSize = sizeof(bf) + sizeof(BITMAPINFOHEADER) + sz;
+        bf.bfReserved1 = 0;
+        bf.bfReserved2 = 0;
+        bf.bfOffBits = sizeof(bf) + sizeof(BITMAPINFOHEADER);
+        fwrite(&bf, sizeof(bf), 1, f);
+        fwrite(&bi.bmiHeader, sizeof(BITMAPINFOHEADER), 1, f);
+        fwrite(bits, 1, sz, f);
+        fclose(f);
+    }
+    free(bits);
+    DeleteObject(hb);
+    DeleteDC(hdcMem);
+    ReleaseDC(hwnd, hdcWin);
+}
+#endif
+
+static void on_timer(int id)
+{
+    double frame_ratio, ratio, randratio;
+
+    (void)id;
+
+    frame_ratio = (double)g_frame / (double)(total_frames - 1);
+    frame_ratio = frame_ratio * frame_ratio;
+    ratio = sin(frame_ratio * M_PI) * 0.743144;
+    randratio = sin(frame_ratio * M_PI * 2.0 + total_frames / 2.0);
+
+    paint_frame(ratio, randratio);
+
+    g_frame++;
+    if (g_frame >= total_frames)
+        g_frame = 0;
+
+#ifdef CAPTURE_FRAME
+    if (!g_capDone && (GetTickCount() - g_capStart) > 2500) {
+        g_capDone = 1;
+        capture_window(1);
+    }
+#endif
+}
+
+/* ============================== setup ============================== */
+
+static void load_or_build_points(void)
+{
+    FILE *fp = fopen("temp.txt", "r");
+    int i;
+
+    if (fp) {
+        for (i = 0; i < FIXED_POINT_SIZE; i++) {
+            if (fscanf(fp, "%lf %lf %lf",
+                       &g_points[i][0], &g_points[i][1], &g_points[i][2]) != 3)
+                break;
+        }
+        fclose(fp);
+        if (i == FIXED_POINT_SIZE)
+            return;
+    }
+
+    gen_points();
+
+    fp = fopen("temp.txt", "w");
+    if (fp) {
+        for (i = 0; i < FIXED_POINT_SIZE; i++)
+            fprintf(fp, "%.18g %.18g %.18g\n",
+                    g_points[i][0], g_points[i][1], g_points[i][2]);
+        fclose(fp);
+    }
+}
+
+int Setup(void)
+{
+    srand((unsigned)GetTickCount());
+
+    load_or_build_points();
+    init_rand_points();
+
+    initWindow("Heart 3D", 100, 60, CW, CH);
+#ifdef CAPTURE_FRAME
+    g_capStart = GetTickCount();
+#endif
+    init_lut();
+
+    paint_frame(0.0, 0.0);
+
+    registerTimerEvent(on_timer);
+    startTimer(0, frame_delay_ms);
+
+    return 0;
+}
